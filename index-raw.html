@@ -26,19 +26,19 @@
 
   <title>阿萬與動物朋友按鈕</title>
 <!-- OG:BEGIN 由 python-scripts/gen_og.py 產生，請勿手動編輯 -->
-  <meta name="description" content="由粉肝製作的非官方音效板網站，目前收藏了4431條網路足跡，西西">
+  <meta name="description" content="由粉肝製作的非官方音效板網站，目前收藏了4788條網路足跡，西西">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="阿萬與動物朋友按鈕">
   <meta property="og:locale" content="zh_TW">
   <meta property="og:title" content="阿萬與動物朋友按鈕">
-  <meta property="og:description" content="由粉肝製作的非官方音效板網站，目前收藏了4431條網路足跡，西西">
+  <meta property="og:description" content="由粉肝製作的非官方音效板網站，目前收藏了4788條網路足跡，西西">
   <meta property="og:image" content="https://pinkdoggy.github.io/soundboard/assets/og/home.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
   <meta property="og:url" content="https://pinkdoggy.github.io/soundboard/">
   <meta name="twitter:card" content="summary">
   <meta name="twitter:title" content="阿萬與動物朋友按鈕">
-  <meta name="twitter:description" content="由粉肝製作的非官方音效板網站，目前收藏了4431條網路足跡，西西">
+  <meta name="twitter:description" content="由粉肝製作的非官方音效板網站，目前收藏了4788條網路足跡，西西">
   <meta name="twitter:image" content="https://pinkdoggy.github.io/soundboard/assets/og/home.png">
   <!-- OG:END -->
   <style>
@@ -3413,13 +3413,51 @@
          * 由 voices.json 的 id_old 欄位建立「舊 id → 新 id」對照表。
          * 若多筆記錄共用同一舊 id（歷史碰撞），陣列後者優先，
          * 與舊版 soundMap（new Map 覆寫）的行為一致。
+         * 也納入 id_prev（改標籤／改名後被換掉的 id），讓舊分享連結能找到音效。
          */
         function buildOldIdMap(soundsJson) {
           const map = new Map();
           for (const s of soundsJson) {
             if (s.id_old && s.id) map.set(String(s.id_old), s.id);
           }
+          for (const [prev, id] of buildPrevIdMap(soundsJson)) map.set(prev, id);
           return map;
+        }
+
+        /** 由 voices.json 的 id_prev 欄位建立「改名前 id → 現行 id」對照表 */
+        function buildPrevIdMap(soundsJson) {
+          const map = new Map();
+          for (const s of soundsJson) {
+            if (s.id && Array.isArray(s.id_prev)) s.id_prev.forEach(p => map.set(String(p), s.id));
+          }
+          return map;
+        }
+
+        /**
+         * 音效改標籤後 id 會跟著檔名改變，舊 id 記在 id_prev。
+         * 每次載入都把最愛與多軌編輯器裡的舊 id 換成現行 id（冪等；對不到的原樣保留）。
+         */
+        function remapRenamedIds(soundsJson) {
+          try {
+            const prevMap = buildPrevIdMap(soundsJson);
+            if (!prevMap.size) return;
+            const favs = state.favorites.map(id => prevMap.get(id) || id);
+            if (favs.some((id, i) => id !== state.favorites[i])) {
+              state.favorites = [...new Set(favs)];
+              state.favSet = new Set(state.favorites);
+              utils.saveFav();
+              console.info('[renamed ids] favorites remapped');
+            }
+            const raw = localStorage.getItem('demaPanel_v1');
+            const data = raw ? JSON.parse(raw) : null;
+            if (!data || !Array.isArray(data.clips) || !data.clips.some(c => c && prevMap.has(String(c.soundId)))) return;
+            const clips = data.clips.map(c => (c && prevMap.has(String(c.soundId)) ? { ...c, soundId: prevMap.get(String(c.soundId)) } : c));
+            localStorage.setItem('demaPanel_v1', JSON.stringify({ ...data, clips, undoStack: [], redoStack: [] }));
+            if (typeof demaPanel !== 'undefined' && demaPanel.reloadFromStorage) demaPanel.reloadFromStorage();
+            console.info('[renamed ids] demaPanel clips remapped');
+          } catch (err) {
+            console.warn('[renamed ids] remap error:', err);
+          }
         }
 
         /** 將單一音效 id 解析為現行 id；已是現行 id 者原樣返回；無法對應回傳 null
@@ -3538,6 +3576,8 @@
           ]);
           // 用戶資料遷移（v1 清除 / v2 舊 id 換新 id / 標記 v3）
           migrateUserDataToV3(soundsJson);
+          // 改標籤造成的 id 變更（id_prev）：每次載入都轉換最愛與多軌編輯器
+          remapRenamedIds(soundsJson);
           // 讀取標籤
           state.tags = {};
           state.tagList = tagsJson.map(t => ({ key: utils.slug(t.key), name: t.name, color: t.color, role: t.role, avatar: t.avatar }));

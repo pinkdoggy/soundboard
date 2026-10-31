@@ -20,6 +20,8 @@
   { "key": "定型文",  "name": "定型文", "color": "#319ace", "role": "category" },
   { "key": "英語",  "name": "英語", "color": "#319ace", "role": "category" },
   { "key": "台語",  "name": "台語", "color": "#319ace", "role": "category" },
+  { "key": "日語",  "name": "日語", "color": "#319ace", "role": "category" },
+  { "key": "法語",  "name": "法語", "color": "#319ace", "role": "category" },
   { "key": "三周年",  "name": "三週年", "color": "#ff893d", "role": "category" },
 
   { "key": "罵",      "name": "罵",     "color": "#e16144", "role": "category" },
