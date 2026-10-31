@@ -13,5 +13,6 @@
   "output": "C:/Users/h/Documents/sounds/原檔案/out",
   "sounds": "C:\\Users\\h\\Documents\\GitHub\\soundboard\\config\\sounds.json",
   "sounds_dir": "C:\\Users\\h\\Documents\\GitHub\\soundboard\\sounds",
-  "overwrite_dup": false
+  "overwrite_dup": false,
+  "batch": "C:\\Users\\h\\Documents\\sounds\\inbox\\20261101-015430"
 }

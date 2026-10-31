@@ -1,805 +1,237 @@
 # Python 腳本與資料管理指南
 
-本文件詳細說明 `/python-scripts`、`/config` 和 `/misc` 目錄的內容，以及音效處理腳本的使用方式。
+本文件說明 `python-scripts/` 與 `config/` 的內容，以及新增社群投稿音效的流程。
 
 ## 目錄
 
-- [目錄結構](#目錄結構)
-- [Python 腳本詳解](#python-腳本詳解)
-- [完整工作流程](#完整工作流程)
-- [配置檔案說明](#配置檔案說明)
-- [雜項檔案](#雜項檔案)
+- [每批投稿的標準流程](#每批投稿的標準流程)
+- [資料格式](#資料格式)
+- [腳本說明](#腳本說明)
+- [安全設計與注意事項](#安全設計與注意事項)
+- [首次設定](#首次設定)
+- [常見問題](#常見問題)
 
 ---
 
-## 目錄結構
+## 每批投稿的標準流程
 
+```bash
+python python-scripts/discord_fetch.py   # 1. 下載標記之後的投稿 → 檢查 → 打標記
+python python-scripts/update_gui.py      # 2. 試聽審核 → 預覽寫入 → 確認寫入
+build.bat                                # 3. 產生分享頁、壓縮 index.html
 ```
-soundboard/
-├── python-scripts/           # Python 處理腳本
-│   ├── 轉檔v3.py             # 音訊轉檔與音量標準化
-│   ├── JSON生成v3.py         # 從檔名生成 JSON 索引
-│   ├── 檔名清理.py           # 批次清理與規範化檔名
-│   ├── ufid64.py             # 生成唯一識別碼
-│   ├── 流程_清理_轉檔_JSON.bat  # Windows 批次腳本（整合流程）
-│   └── JSON編碼UUID.bat      # Windows 批次腳本（JSON + ID）
-├── config/                   # 配置與資料檔案
-│   ├── sounds.json           # 音效清單（主要資料）
-│   ├── sounds-old.json       # 舊版備份
-│   ├── tags.json             # 標籤定義
-│   ├── vote-results.json     # 票選結果
-│   └── 新增資料夾/           # 備份與測試檔案
-└── misc/                     # 雜項檔案
-    └── 第一屆音效板票選結果.csv  # 原始票選資料
-```
+
+部署前用 `git diff config/voices.json` 確認只有尾端新增。
+
+第一次使用（或懷疑設定有問題）時，先跑 `discord_fetch.py --dry-run`，再跑 `--no-mark`。
 
 ---
 
-## Python 腳本詳解
+## 資料格式
 
-### 1. 檔名清理.py
-
-**目的**：批次規範化音效檔案的檔名，確保符合命名規則。
-
-#### 功能
-
-1. 將底線 `_` 改為連字號 `-`
-2. 移除連字號左右的空白（`a - b.mp3` → `a-b.mp3`）
-3. 移除副檔名前的多餘連字號（`foo-.mp3` → `foo.mp3`）
-4. 合併連續方括弧標籤（`[A][B][C]` → `[A,B,C]`）
-5. 清理方括弧內外的空白（`[ A ]` → `[A]`）
-6. 統一全形/半形標點符號
-
-#### 使用方式
-
-```bash
-# 基本用法：清理腳本所在目錄
-python 檔名清理.py
-
-# 指定輸入目錄
-python 檔名清理.py -i /path/to/sounds/
-
-# 包含隱藏檔案
-python 檔名清理.py -i sounds/ --include-hidden
-```
-
-#### 參數說明
-
-| 參數 | 說明 | 預設值 |
-|------|------|--------|
-| `-i, --input` | 輸入資料夾路徑 | 腳本所在目錄 |
-| `--include-hidden` | 處理隱藏檔案（`.` 開頭） | 否 |
-
-#### 範例
-
-**執行前：**
-```
-萬_最棒的音效版.mp3
-貓_豹_合作 [ 笑 ] [ 迷因 ].mp3
-瓦 - 開燈啊-.mp3
-```
-
-**執行後：**
-```
-萬-最棒的音效版.mp3
-貓-豹-合作[笑,迷因].mp3
-瓦-開燈啊.mp3
-```
-
-#### 注意事項
-
-- **就地更名**：直接修改檔名，無法復原
-- **目標衝突檢查**：若目標檔名已存在，會跳過該檔案
-- **建議先備份**：處理前建議備份重要檔案
-
----
-
-### 2. 轉檔v3.py
-
-**目的**：批次轉換音訊檔案為標準化 MP3，並進行音量標準化（EBU R128 loudnorm）。
-
-#### 功能
-
-1. **格式轉換**：支援 `.mp4`, `.mp3`, `.m4a`, `.wav`, `.flac` 轉為 MP3
-2. **音量標準化**：使用 FFmpeg loudnorm 濾鏡（EBU R128 標準）
-   - 目標響度：-14 LUFS
-   - 真峰值：-1.5 dBTP
-   - 動態範圍：11 LRA
-3. **兩段式 + 後備方案**：
-   - 預設：分析 → 套用（精確）
-   - 失敗時：單段式 loudnorm（後備）
-4. **智慧編碼策略**：
-   - MP3 檔案若取樣率已符合目標，保持原位元率
-   - 其他情況使用 VBR V4 編碼
-5. **並行處理**：多核心加速（可設定工作數）
-
-#### 使用方式
-
-```bash
-# 基本用法：轉換當前目錄所有音訊檔案
-python 轉檔v3.py -o 已轉換/
-
-# 指定輸入與輸出目錄
-python 轉檔v3.py -i raw-audio/ -o converted/
-
-# 遞迴處理子目錄
-python 轉檔v3.py -i sounds/ -o output/ --recursive
-
-# 保留立體聲（預設為單聲道）
-python 轉檔v3.py -i sounds/ -o output/ --stereo
-
-# 強制覆寫已存在檔案
-python 轉檔v3.py -i sounds/ -o output/ --force
-
-# 乾跑模式（僅顯示指令，不執行）
-python 轉檔v3.py -i sounds/ -o output/ --dry-run
-
-# 自訂音量標準化參數
-python 轉檔v3.py -i sounds/ -o output/ --I -16 --TP -2.0 --LRA 7.0
-
-# 指定並行工作數
-python 轉檔v3.py -i sounds/ -o output/ --workers 4
-```
-
-#### 參數說明
-
-| 參數 | 說明 | 預設值 |
-|------|------|--------|
-| `-i, --input` | 輸入資料夾 | 當前目錄 |
-| `-o, --output` | 輸出資料夾（必填） | - |
-| `--recursive` | 遞迴處理子目錄 | 否 |
-| `--stereo` | 保留原聲道數 | 否（單聲道） |
-| `--force` | 強制覆寫已存在檔案 | 否 |
-| `--dry-run` | 僅顯示指令，不執行 | 否 |
-| `--sample-rate` | 目標取樣率（Hz） | 32000 |
-| `--workers` | 並行工作數（0=自動） | 0 |
-| `--I` | loudnorm 目標響度（LUFS） | -14.0 |
-| `--TP` | loudnorm 真峰值（dBTP） | -1.5 |
-| `--LRA` | loudnorm 動態範圍 | 11.0 |
-
-#### 技術細節
-
-**兩段式 loudnorm 流程：**
-
-```bash
-# Pass 1: 分析
-ffmpeg -i input.mp3 -af "loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json" -f null -
-
-# Pass 2: 套用（帶入分析結果）
-ffmpeg -i input.mp3 \
-  -af "loudnorm=I=-14:TP=-1.5:LRA=11:measured_I=-16.2:measured_TP=-2.1:..." \
-  -c:a libmp3lame -q:a 4 -ar 32000 -ac 1 output.mp3
-```
-
-**後備方案（單段式）：**
-
-當兩段式失敗時（如檔案損壞、音訊異常），自動改用單段式：
-
-```bash
-ffmpeg -i input.mp3 \
-  -af "loudnorm=I=-14:TP=-1.5:LRA=11" \
-  -c:a libmp3lame -q:a 4 -ar 32000 -ac 1 output.mp3
-```
-
-#### 依賴需求
-
-- **FFmpeg**：必須安裝並在 PATH 中
-- **FFprobe**：通常隨 FFmpeg 一起安裝
-- **Python 套件**：`tqdm`（進度條）
-
-安裝依賴：
-
-```bash
-pip install tqdm
-```
-
-#### 效能建議
-
-- **並行工作數**：建議設為 CPU 核心數的 50-75%（`--workers 4` / `--workers 6`）
-- **記憶體消耗**：每個工作約需 100-200 MB
-- **處理速度**：單檔約 1-3 秒（取決於長度與 CPU）
-
----
-
-### 3. JSON生成v3.py
-
-**目的**：掃描音效檔案，從檔名解析標題與標籤，生成標準 JSON 索引。
-
-#### 功能
-
-1. **遞迴掃描**：遞迴搜尋目錄下所有 `.mp3` 檔案
-2. **檔名解析**：
-   - 格式：`<主播1>-<主播2>-<標題>[<標籤1>,<標籤2>]`
-   - 支援主播縮寫自動轉換（萬 → 阿萬、狗 → Matsuko 等）
-   - 支援類型分類標籤（方括弧內）
-3. **路徑保留**：輸出相對路徑（相對於輸入根目錄）
-4. **標準 JSON 格式**：產出符合網站需求的 JSON 陣列
-
-#### 使用方式
-
-```bash
-# 基本用法：掃描當前目錄，輸出到 mp3_index.json
-python JSON生成v3.py
-
-# 指定輸入與輸出
-python JSON生成v3.py -i sounds/ -o config/sounds.json
-
-# 輸出到標準輸出（stdout）
-python JSON生成v3.py -i sounds/ -o stdout
-
-# 或使用 "-"
-python JSON生成v3.py -i sounds/ -o -
-```
-
-#### 參數說明
-
-| 參數 | 說明 | 預設值 |
-|------|------|--------|
-| `-i, --input` | 輸入根目錄 | `.`（當前目錄） |
-| `-o, --output` | 輸出檔案路徑 | `mp3_index.json` |
-
-#### 檔名解析規則
-
-**主播縮寫對照：**
-
-| 縮寫 | 完整名稱 |
-|------|----------|
-| 萬 | 阿萬 |
-| 狗 | Matsuko |
-| 貓 | 貓下去 |
-| 豹 | 豹子頭 |
-| 瓦 | 瓦哈 |
-| 雞 | 花雕雞 |
-| 鼠 | 鼠ki雅 |
-| 鈴鼠 | 馬鈴鼠 |
-
-**解析範例：**
-
-| 檔名 | 解析結果 |
-|------|----------|
-| `萬-最棒的音效版.mp3` | title: "最棒的音效版"<br>tags: ["阿萬"] |
-| `萬-豹-合作片段[笑,迷因].mp3` | title: "合作片段"<br>tags: ["阿萬", "豹子頭", "笑", "迷因"] |
-| `貓-狗-對話[SUS].mp3` | title: "對話"<br>tags: ["貓下去", "Matsuko", "SUS"] |
-
-**支援的分隔符：**
-
-- 連字號：`-`, `－`, `‐`, `–`, `—`, `―`（全形/半形/各種變體）
-- 標籤分隔：`,`, `，`, `、`（逗號、頓號）
-- 標籤括弧：`[]`, `〔〕`（半形/全形）
-
-#### 輸出格式
-
-```json
-[
-  {
-    "file": "萬-最棒的音效版.mp3",
-    "title": "最棒的音效版",
-    "tags": ["阿萬"]
-  }
-]
-```
-
-#### 注意事項
-
-- **不含 `id` 欄位**：需要執行 `ufid64.py` 生成唯一 ID
-- **標籤去重**：同一標籤只會出現一次
-- **順序保持**：主播標籤在前，類型標籤在後
-
----
-
-### 4. ufid64.py
-
-**目的**：為 JSON 記錄生成唯一、決定性的識別碼（Unique File ID）。
-
-#### 功能
-
-1. **決定性 ID**：相同 `file` 欄位永遠產生相同 ID
-2. **可配置長度**：支援 4/8/16 bytes（對應約 6/11/22 字元）
-3. **碰撞處理**：
-   - 嚴格模式：檢測碰撞並中止
-   - 自動解碰模式：自動調整參數直到唯一
-4. **版本驗證**：檢查既有 ID 是否與本次參數一致
-5. **命名空間支援**：隔離不同專案的 ID 空間
-
-#### 使用方式
-
-```bash
-# 基本用法：為 sounds.json 生成 ID（輸出到 stdout）
-python ufid64.py config/sounds.json
-
-# 就地覆寫原檔案
-python ufid64.py config/sounds.json --inplace
-
-# 指定命名空間與 ID 長度（推薦）
-python ufid64.py config/sounds.json \
-  --namespace "soundboard" \
-  --bytes 4 \
-  --inplace
-
-# 自動解碰模式（處理碰撞）
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --namespace "soundboard" \
-  --bytes 8 \
-  --inplace
-
-# 全部重新生成（修正既有 ID）
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --force \
-  --namespace "soundboard" \
-  --bytes 4 \
-  --inplace
-
-# 輸出到指定檔案
-python ufid64.py config/sounds.json \
-  -o config/sounds-with-id.json \
-  --namespace "soundboard"
-```
-
-#### 參數說明
-
-| 參數 | 說明 | 預設值 |
-|------|------|--------|
-| `input` | 輸入 JSON 檔案（位置參數） | - |
-| `-o, --output` | 輸出檔案路徑 | stdout |
-| `--inplace` | 就地覆寫輸入檔案 | 否 |
-| `--namespace` | 命名空間（推薦使用） | 無 |
-| `--bytes` | ID 長度（4/8/16） | 4 |
-| `--force` | 強制重新生成所有 ID | 否 |
-| `--auto-resolve` | 自動解碰模式 | 否（嚴格模式） |
-| `--normalize` | Unicode 正規化方式 | `nfkc` |
-| `--no-casefold` | 停用大小寫折疊 | 啟用 |
-| `--no-strip` | 停用前後空白去除 | 啟用 |
-| `--fail-on-mismatch` | 既有 ID 不符時中止 | 警告 |
-| `--no-verify-existing` | 不驗證既有 ID | 驗證 |
-
-#### 技術細節
-
-**ID 生成演算法：**
+### 目錄
 
 ```
-transform(filename) = normalize(filename) with NFKC + casefold + strip
-payload = "ufid:v1:{namespace}:{transformed}:{k}"
-salt = SHA256(namespace)[:16]  # if namespace provided
-hash = BLAKE2b(payload, digest_size=nbytes, person='UFIDv1', salt=salt)
-id = Base64url(hash) without padding
+config/voices.json      音效清單（網站讀取；陣列順序 = 網站預設顯示順序）
+config/tags.json        標籤定義（實況主 role=streamer、分類 role=category）
+config/vote-results.json 票選結果（以 id 對應）
+voices/                 音檔（扁平，不分子資料夾）
+s/<id>.html             每條音效的分享頁（gen_og.py 產生）
 ```
 
-**碰撞機率（Birthday Paradox）：**
-
-| ID 長度 | 熵（bits） | 50% 碰撞機率於 | 適用範圍 |
-|---------|-----------|--------------|----------|
-| 4 bytes | 32 | ~77k 項目 | 小型專案（< 5k） |
-| 8 bytes | 64 | ~5 billion | 中型專案（< 1M） |
-| 16 bytes | 128 | ~1.8×10^19 | 任意規模 |
-
-**建議：**
-- **< 5000 音效**：4 bytes 可接受
-- **5k - 50k**：使用 8 bytes
-- **> 50k 或嚴格需求**：使用 16 bytes
-
-#### 模式說明
-
-**嚴格模式（預設）：**
-
-1. 補齊缺少的 ID（`id` 為 null 或不存在）
-2. 檢查碰撞（任何重複立即中止）
-3. 驗證既有 ID 與本次參數一致性（警告）
-
-**自動解碰模式（`--auto-resolve`）：**
-
-1. 保留既有 ID（除非 `--force`）
-2. 對缺少 ID 的記錄，嘗試 k=0,1,2,... 直到唯一
-3. 若 `--force`：全部重新生成，確保一致性
-
-#### 範例場景
-
-**場景 1：首次生成 ID**
-
-```bash
-python ufid64.py config/sounds.json \
-  --namespace "soundboard" \
-  --bytes 4 \
-  --inplace
-```
-
-結果：所有記錄新增 `id` 欄位。
-
-**場景 2：新增音效後補充 ID**
-
-```bash
-# 只為缺少 ID 的記錄生成（不動既有）
-python ufid64.py config/sounds.json --inplace --namespace "soundboard"
-```
-
-**場景 3：發現碰撞，自動修復**
-
-```bash
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --namespace "soundboard" \
-  --inplace
-```
-
-**場景 4：升級 ID 長度（4 → 8 bytes）**
-
-```bash
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --force \
-  --bytes 8 \
-  --namespace "soundboard" \
-  --inplace
-```
-
----
-
-### 5. 批次腳本（Windows）
-
-#### 流程_清理_轉檔_JSON.bat
-
-整合完整流程的 Windows 批次腳本。
-
-**執行步驟：**
-
-1. 檔名清理
-2. 音訊轉檔
-3. 生成 JSON 索引
-
-#### JSON編碼UUID.bat
-
-僅執行 JSON 生成與 ID 生成。
-
----
-
-## 完整工作流程
-
-### 標準流程（從原始音訊到部署）
-
-```bash
-# 前置：確保已安裝 Python 與 FFmpeg
-pip install tqdm
-
-# === Step 1: 檔名規範化 ===
-cd python-scripts
-python 檔名清理.py -i ../sounds/
-
-# === Step 2: 音訊轉檔與標準化 ===
-python 轉檔v3.py \
-  -i ../sounds/ \
-  -o ../sounds/已轉換/ \
-  --recursive \
-  --workers 4
-
-# === Step 3: 替換原檔案（可選） ===
-# 將已轉換目錄的檔案移回 sounds/
-# 或直接在 sounds/ 目錄執行轉檔（需要額外磁碟空間）
-
-# === Step 4: 生成 JSON 索引 ===
-python JSON生成v3.py \
-  -i ../sounds/ \
-  -o ../config/sounds.json
-
-# === Step 5: 生成唯一 ID ===
-python ufid64.py ../config/sounds.json \
-  --namespace "soundboard" \
-  --bytes 4 \
-  --inplace
-
-# === Step 6: 驗證 JSON 格式 ===
-# 使用線上 JSON 驗證工具或：
-python -m json.tool ../config/sounds.json > /dev/null && echo "JSON 格式正確"
-
-# === Step 7: 部署 ===
-# 上傳 sounds/ 和 config/sounds.json 到伺服器
-```
-
-### 增量更新流程（新增音效）
-
-```bash
-# 1. 將新音效放入 sounds/new/ 目錄
-
-# 2. 清理檔名
-python 檔名清理.py -i ../sounds/new/
-
-# 3. 轉檔
-python 轉檔v3.py -i ../sounds/new/ -o ../sounds/
-
-# 4. 重新生成 JSON（掃描整個 sounds/ 目錄）
-python JSON生成v3.py -i ../sounds/ -o ../config/sounds.json
-
-# 5. 補充新音效的 ID（不動既有 ID）
-python ufid64.py ../config/sounds.json \
-  --namespace "soundboard" \
-  --inplace
-```
-
-### 修復既有問題流程
-
-**問題：發現 ID 碰撞**
-
-```bash
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --namespace "soundboard" \
-  --inplace
-```
-
-**問題：音量不一致**
-
-```bash
-# 重新轉檔所有音效（慎用）
-python 轉檔v3.py -i sounds/ -o sounds-remastered/ --force
-```
-
-**問題：標籤錯誤**
-
-1. 修正檔名（重新命名或使用檔名清理腳本）
-2. 重新生成 JSON
-3. 若 `file` 欄位改變，需重新生成 ID（`--force`）
-
----
-
-## 配置檔案說明
-
-### config/sounds.json
-
-**結構：** JSON 陣列，每個元素為一個音效記錄。
-
-**必要欄位：**
+### voices.json
 
 ```json
 {
-  "file": "萬-最棒的音效版.mp3",
-  "title": "最棒的音效版",
-  "tags": ["阿萬"],
-  "id": "Fz95EA"
+    "file": "阿萬_靠腰喔[髒話].mp3",
+    "title": "靠腰喔",
+    "tags": ["阿萬", "髒話"],
+    "id": "7XPHxw",
+    "id_old": "xxxxxx",
+    "id_prev": ["yyyyyy"]
 }
 ```
 
-| 欄位 | 類型 | 說明 | 生成方式 |
-|------|------|------|----------|
-| `file` | string | 音效檔案路徑（相對於 sounds/） | JSON生成v3.py |
-| `title` | string | 顯示標題 | JSON生成v3.py |
-| `tags` | string[] | 標籤陣列 | JSON生成v3.py |
-| `id` | string | 唯一識別碼 | ufid64.py |
+- 檔案編碼 UTF-8、CRLF 換行、縮排 4。
+- `id_old` 只存在於 2026-07 改版前就有的音效，網頁用來遷移舊的最愛與舊的分享連結。**永遠不要修改或刪除它。**
+- `id_prev` 只存在於改過檔名（例如補標籤）的音效，是改名前用過的 id（清單，舊的在前）。網頁每次載入都會把最愛與多軌編輯器裡的這些 id 換成現行 id，`gen_og.py` 也會為它們保留轉址頁，舊分享連結因此繼續有效。由 `fix_voices_naming.py` 自動維護，這些 id 永不再分配給別的音效。**不要手動修改或刪除。**
+- 網站允許 `tags.json` 以外的自由標籤（例如「阿邁」），會以預設樣式顯示。
 
-**維護注意事項：**
+### 檔名規範
 
-- **不可手動編輯 `id`**：ID 由 `file` 欄位決定性生成，手動修改會導致不一致
-- **可手動編輯 `title` 和 `tags`**：調整顯示標題或標籤分類
-- **若修改 `file`**：需重新執行 `ufid64.py --force` 更新 ID
-
-### config/tags.json
-
-**結構：** JSON 陣列，定義所有標籤的顯示樣式。
-
-**範例：**
-
-```json
-[
-  {
-    "key": "阿萬",
-    "name": "阿萬",
-    "color": "#f59e0b",
-    "role": "streamer",
-    "avatar": "avatars/drr1.png"
-  },
-  {
-    "key": "笑",
-    "name": "笑",
-    "color": "#edb34e",
-    "role": "category"
-  }
-]
+```
+<實況主tag>_<實況主tag>_<title>[<其他tag>][<其他tag>].<副檔名>
 ```
 
-| 欄位 | 類型 | 說明 | 必填 |
-|------|------|------|------|
-| `key` | string | 標籤鍵值（與 sounds.json 的 tags 對應） | 是 |
-| `name` | string | 顯示名稱 | 是 |
-| `color` | string | 標籤顏色（hex） | 是 |
-| `role` | string | 角色類型（"streamer" / "category"） | 是 |
-| `avatar` | string | 頭像路徑 | streamer 必填 |
+- 實況主 = `tags.json` 中 role=streamer 的 key。tag 的順序沿用該筆資料 `tags` 陣列的順序。
+- title 的處理：底線換成空白，Windows 禁用字元換成全形（＼／：＊？＂＜＞｜），去除前後空白。
+- 同名時在 title 後加 ` (2)`、` (3)`。
+- 實作在 `fix_voices_naming.canonical_name`，所有腳本都共用這一份。
 
-**維護：** 手動編輯，新增主播或類型標籤時更新。
+### id
 
-### config/vote-results.json
-
-**結構：** 票選結果資料（可選）。
-
-**範例：**
-
-```json
-[
-  {
-    "file": "萬-最棒的音效版.mp3",
-    "votes": 150,
-    "rank": 1
-  }
-]
 ```
+ufid64.ufid(file, namespace=None, k, "nfkc", casefold=True, strip=True, nbytes=4)
+```
+
+- **不使用 namespace。** 碰撞時 k 從 0 開始遞增。
+- id 由檔名決定性計算。檔名變更就必須重算 id，並同步 vote-results、把舊 id 記入 `id_prev`（`fix_voices_naming.py` 會處理）。
+- ⚠ 不要執行 `ufid64.py --namespace ...` 或 `--force`。這會讓全部 id 改變，所有訪客的最愛與分享連結都會失效。
 
 ---
 
-## 雜項檔案
+## 腳本說明
 
-### misc/第一屆音效板票選結果.csv
+### discord_fetch.py：下載投稿
 
-**內容：** 社群票選活動的原始結果資料。
+掃描分類底下的每個論壇頻道（每個頻道對應一位實況主）中的每個貼文，從「南的拉線標記：已下載」之後開始下載音檔附件。
 
-**格式：** CSV 檔案，包含音效檔名、票數等資訊。
+| 參數 | 說明 |
+|---|---|
+| （無） | 下載、檢查並打標記 |
+| `--dry-run` | 只列出每個貼文找到的標記與待下載數量，不下載、不標記 |
+| `--no-mark` | 下載並檢查，但不打標記 |
+| `--from-start` | 找不到標記的貼文從頭下載（預設略過） |
 
-**用途：**
-- 生成 `config/vote-results.json`
-- 歷史記錄保存
+**標記規則**
+- 標記是指第一行完全等於「南的拉線標記：已下載」的訊息，而且作者是 bot 本身或設定檔 `marker_user_ids` 中的帳號。其他人貼同樣的文字不算數。
+- 你手打的標記：從標記本身的位置往後抓。
+- bot 打的標記：第二行會附上「至 <訊息連結>」，下次從那則訊息之後開始抓。下載途中有人投稿也不會被標記蓋過而漏掉。
+- 只有該貼文的所有附件都完整下載（位元組數與 Discord 回報的相符）才會打標記。有下載失敗的貼文不打標記，以非 0 結束，重跑即可。
+- 下載完整但無法解碼為音訊的檔案（損毀、非音訊）會放進 `invalid/`，並列在報告裡。這種情況屬於投稿內容的問題，不會擋住標記。
+- 已下載過的附件 ID 記錄在 `discord_state.json`。就算標記沒打成功，重跑也不會重複下載。
 
-**處理方式：**
-
-```python
-# 範例：CSV 轉 JSON 腳本（未提供，需自行編寫）
-import csv
-import json
-
-with open('misc/第一屆音效板票選結果.csv', 'r', encoding='utf-8') as f:
-    reader = csv.DictReader(f)
-    data = list(reader)
-
-with open('config/vote-results.json', 'w', encoding='utf-8') as f:
-    json.dump(data, f, ensure_ascii=False, indent=2)
+**產出（一次執行 = 一個批次）**
 ```
+<staging>/<時間戳>/raw/<頻道名>/<訊息ID>_<序號>_<原檔名>   原始音檔（以訊息 ID 前綴，保證不撞名）
+<staging>/<時間戳>/invalid/<頻道名>/...                     無法解碼的檔案
+<staging>/<時間戳>/manifest.json                            來源：頻道、投稿者、訊息連結、原檔名、sha256…
+<staging>/<時間戳>/report.txt
+```
+
+### update_gui.py：審核介面
+
+1. 選擇批次（「最新批次」會自動找 staging 底下最新的批次），按「載入／前處理」。
+   - 第一次會轉檔，並由檔名產生建議的 title、tags、檔名與 id。
+   - 之後再開會直接載入 `review.json`，審核進度不會遺失。
+2. 逐筆審核。
+   - 空白鍵：試聽。
+   - Enter：開啟 Discord 原訊息。
+   - A / R / P：收錄 / 退件 / 待審。按完會自動跳到下一筆。
+   - 雙擊 title 或 tags 可以修改，寫入檔名與 id 會即時重算，並即時檢查同名衝突。
+3. 紅底（⛔）的列必須先處理，例如同名衝突、未轉檔、標題空白。「處理同名衝突…」可以新舊並列試聽，然後選擇：
+   - 改名後收錄：自動建議 ` (2)`。
+   - 退件。
+   - 取代既有音檔：既有音效的 title、tags、id 都不變，只換掉音檔內容；舊音檔會備份。
+4. 按「預覽寫入（dry-run）」，再按「確認寫入」。
+
+檔名解析規則：
+- 前綴以 `_` 或各式連字號分隔，只有「已知的實況主名稱或縮寫」（萬、貓、狗、豹、瓦、雞、鼠、鈴鼠、謝）會被當成 tag。遇到第一個不認得的片段就停，剩下的全部是標題。
+  - Discord 會把檔名中的空白轉成底線，所以「萬_好啦_我錯了」會被解析成「阿萬」＋標題「好啦 我錯了」。
+- 尾端的 `[..]` 是分類標籤（`[笑,迷因]`、`[笑_迷因]` 與 `[笑][迷因]` 都可以）。大小寫會對齊 `tags.json`，例如 `sus` 會變成 `SUS`。
+- 語言標籤接受縮寫與別名：`[日] [日文]`→日語、`[英] [英文]`→英語、`[法] [法文]`→法語、`[台] [臺] [臺語]`→台語（`voices_ingest.TAG_ALIASES`）。網站從未用過的新標籤會提醒你確認。
+- 頻道對應的實況主一定會出現在 tags 裡。檔名中的實況主和頻道不符時會提醒。
+
+### voices_ingest.py：前處理與寫入（GUI 的核心，也可以直接用）
+
+```bash
+python voices_ingest.py prepare <批次>             # 轉檔 + 產生 review.json
+python voices_ingest.py prepare <批次> --no-convert # 只重算建議
+python voices_ingest.py apply   <批次>             # dry-run 報告
+python voices_ingest.py apply   <批次> --execute   # 實際寫入
+python voices_ingest.py verify                      # 全量檢查 voices/ 與 voices.json
+```
+
+`apply --execute` 的步驟：
+1. 在 `backup-ingest/<時間戳>/` 備份 `voices.json`、`tags.json`、`vote-results.json`（若有取代，連同舊音檔）。每次執行都是獨立的資料夾，不會互相覆蓋。
+2. 以獨佔模式建立新音檔。目標已存在就中止，**絕不覆蓋**。
+3. `voices.json` 只在尾端附加。先寫暫存檔再改名，CRLF、縮排 4。
+4. 驗證：
+   - 既有條目逐筆比對，必須完全不變。
+   - 新條目與預期一致。
+   - 音檔內容與來源的 sha256 相同。
+   - 全量檢查沒有新增問題：JSON 與磁碟對帳、檔名規範、id 可由檔名重算、沒有重複。
+5. 任一步失敗就自動還原到寫入前的狀態。
+6. 在 `review.json` 標記已寫入的項目（重跑不會重複新增），並寫出 `ingest-log.csv`（file、id、來源訊息、投稿者）。
+
+### 轉檔v3.py：轉檔與響度標準化
+
+- 支援 `.mp4 .mp3 .m4a .wav .flac .ogg .opus .webm .aac`。
+- 一律轉成 MP3，使用 EBU R128 loudnorm（I=-14 LUFS、TP=-1.5 dBTP、LRA=11）。預設轉成單聲道、取樣率 32000 Hz。兩段式 loudnorm 失敗時改用單段式後備。
+- 先寫到 `<輸出>.part`，成功後才改名為正式檔名。中斷不會留下殘缺的 mp3。
+- 多個輸入會產生同一個輸出（例如 `a.m4a` 與 `a.mp4`）時直接中止。
+- 有任何一檔失敗就以退出碼 1 結束。
+- 通常由 `voices_ingest.py prepare` 呼叫，不需要手動執行。
+
+```bash
+python 轉檔v3.py -i <輸入> -o <輸出> [--recursive] [--stereo] [--force] [--dry-run] [--workers N]
+```
+
+### fix_voices_naming.py：檔名與 id 規範校正
+
+如果手動改了 `voices.json` 的 title 或 tags，用它把檔名與 id 調回規範（同步 vote-results、舊 id 記入 `id_prev`）。預設 dry-run，加 `--execute` 才會執行。它是冪等的，可以重複執行。每次執行都在 `backup-voices-naming/<時間戳>/` 留一份獨立備份，失敗會自動還原檔名與 config。
+
+### retag_voices.py：替既有音效補標籤
+
+```bash
+python retag_voices.py decisions.json            # dry-run
+python retag_voices.py decisions.json --execute  # 實際執行，之後跑 build.bat
+```
+
+`decisions.json` 的格式是 `{"標籤": ["檔名", ...]}`。標籤必須已存在於 `tags.json`。實際的更名、id 重算、備份、驗證與還原都交給 `fix_voices_naming.py`。
+
+### build.py / gen_og.py：建置
+
+由 `build.bat` 呼叫：產生分享頁 `s/<id>.html` 與 OG 縮圖，再壓縮 `index-raw.html` → `index.html`。音效有增減後一定要重跑。
+
+### legacy/：已停用
+
+舊的 `sounds/` 時代流程（檔名清理、JSON生成v3、流程1/2、檢查音效一致性）。這些腳本與現行格式不相容，而且有會遺失音效的缺陷，詳見 `python-scripts/legacy/README.md`。
 
 ---
 
-## 常見問題與除錯
+## 安全設計與注意事項
 
-### Q1: FFmpeg 找不到
-
-**錯誤訊息：**
-```
-錯誤：找不到 ffmpeg，請先安裝並確認在 PATH 中。
-```
-
-**解決方法：**
-
-1. 安裝 FFmpeg：
-   - Windows: 下載 [FFmpeg](https://ffmpeg.org/download.html) 並加入 PATH
-   - macOS: `brew install ffmpeg`
-   - Linux: `sudo apt install ffmpeg`
-
-2. 驗證安裝：
-   ```bash
-   ffmpeg -version
-   ```
-
-### Q2: 轉檔失敗（loudnorm 錯誤）
-
-**錯誤訊息：**
-```
-[FAIL] output.mp3
-兩段式 loudnorm 套用/轉檔失敗
-```
-
-**可能原因：**
-- 音訊檔案損壞
-- 音訊串流異常（無聲音、極低音量等）
-- FFmpeg 版本過舊
-
-**解決方法：**
-- 腳本會自動嘗試後備方案（單段式 loudnorm）
-- 若仍失敗，手動檢查該檔案：
-  ```bash
-  ffprobe -v error -show_entries stream=codec_name,channels,sample_rate input.mp3
-  ```
-
-### Q3: JSON 生成後無 ID
-
-**原因：** 未執行 `ufid64.py`。
-
-**解決：**
-```bash
-python ufid64.py config/sounds.json --inplace --namespace "soundboard"
-```
-
-### Q4: ID 碰撞錯誤
-
-**錯誤訊息：**
-```
-Collision(s) detected:
-  id=abc123 -> 2 records
-```
-
-**解決方法：**
-
-使用自動解碰模式：
-
-```bash
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --namespace "soundboard" \
-  --inplace
-```
-
-或增加 ID 長度：
-
-```bash
-python ufid64.py config/sounds.json \
-  --auto-resolve \
-  --force \
-  --bytes 8 \
-  --namespace "soundboard" \
-  --inplace
-```
-
-### Q5: 檔名包含特殊字元導致解析錯誤
-
-**解決方法：**
-
-1. 先執行檔名清理腳本
-2. 手動檢查並修正不符合規範的檔名
-3. 避免使用特殊符號（如 `|`, `?`, `*`, `<`, `>` 等）
+- 下載暫存區在 repo 外（預設 `C:\Users\h\Documents\sounds\inbox`）。每個批次自成一個資料夾，不會跨批次混用。
+- 原始下載檔不會被改名或修改。轉檔輸出放在同一批次的 `converted/`。
+- 只有 `voices_ingest.py apply --execute` 會寫入網站資料，GUI 只編輯批次內的 `review.json`。
+- `discord_fetch.ini`（含 token）、`discord_state.json`、`backup-ingest/` 都已列入 `.gitignore`。
 
 ---
 
-## 最佳實踐
+## 首次設定
 
-### 1. 命名規範
-
-**檔名格式：**
-```
-<主播縮寫>-<標題>[<標籤1>,<標籤2>].mp3
-```
-
-**範例：**
-- ✅ `萬-最棒的音效版.mp3`
-- ✅ `狗-萬-GAYBAR[唱,迷因].mp3`
-- ❌ `萬_最棒的音效版.mp3`（使用底線）
-- ❌ `萬 - 最棒的音效版.mp3`（多餘空白）
-- ❌ `最棒的音效版.mp3`（缺少主播）
-- ❌ `萬-最棒的音效版-.mp3`（多餘的-dash）
-
-### 2. 批次處理建議
-
-**大量新增音效時：**
-
-1. 分批處理（避免一次轉檔過多導致系統負載過高）
-2. 驗證每批結果
-3. 增量更新 JSON（而非全部重新生成）
-
-**範例：**
-
-```bash
-# 處理第一批
-python 轉檔v3.py -i batch1/ -o sounds/ --workers 4
-
-# 驗證
-ls sounds/ | wc -l
-
-# 處理第二批
-python 轉檔v3.py -i batch2/ -o sounds/ --workers 4
-
-# 最後統一生成 JSON 與 ID
-python JSON生成v3.py -i sounds/ -o config/sounds.json
-python ufid64.py config/sounds.json --inplace --namespace "soundboard"
-```
+1. 安裝依賴：`pip install -r requirements.txt`，並確認 `ffmpeg`、`ffprobe`、`ffplay` 都在 PATH 中。
+2. 到 [Discord Developer Portal](https://discord.com/developers/applications) 建立應用程式，進入 Bot 頁面：
+   - 按 Reset Token 取得 token。
+   - **開啟 Message Content Intent。** 沒開的話讀不到訊息內容與附件。
+3. 在 OAuth2 → URL Generator 勾選 `bot`，權限勾選：
+   - View Channels
+   - Read Message History
+   - Send Messages in Threads
+   
+   用產生的網址把 bot 邀請進伺服器。
+4. 複製 `python-scripts/discord_fetch.example.ini` 為 `discord_fetch.ini`，填入：
+   - token
+   - 你的使用者 ID（`marker_user_ids`）
+   - 視需要填寫「頻道 → 實況主」對照
+5. 試跑：
+   - `python discord_fetch.py --dry-run`：核對每個貼文找到的標記與數量。
+   - `python discord_fetch.py --no-mark`：核對下載結果。
+   - 都沒問題後再正式執行。
 
 ---
 
-## 進階主題
+## 常見問題
 
-### 自訂 loudnorm 參數
+**Q：某個貼文顯示「找不到標記，略過」**
+該貼文從來沒有被標記過，或標記是別人貼的。可以先在該貼文手動回覆一次標記，或用 `--from-start` 從頭下載。
 
-針對特定類型音效調整標準化參數：
+**Q：寫入時出現「衝突：與既有音效同名」**
+投稿的 title 和 tags 跟現有音效完全一樣。用「處理同名衝突…」試聽比較後，選擇改名、退件或取代。
 
-```bash
-# 較低響度（適合環境音、ASMR）
-python 轉檔v3.py -i asmr/ -o output/ --I -18 --LRA 15
+**Q：想撤銷一次寫入**
+`backup-ingest/<時間戳>/` 裡有寫入前的 `voices.json`，`ingest-log.csv` 列出了新增的檔名。把 `voices.json` 還原，刪掉列出的音檔，再跑 `python voices_ingest.py verify` 確認。
 
-# 較高響度（適合音樂、唱歌）
-python 轉檔v3.py -i music/ -o output/ --I -11 --TP -1.0 --LRA 7
-```
-
----
-
-更多技術細節請參閱 [architecture.md](architecture.md)。
+**Q：檢查整個資料庫是否一致**
+`python python-scripts/voices_ingest.py verify`

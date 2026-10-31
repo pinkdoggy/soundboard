@@ -16,6 +16,11 @@ voices 檔名／id 規範校正（通用，可重複執行）
      已經有效的 id 一律保留不動；只有失效的才重新計算。
   3. id_old 原封不動保留（第二版用戶最愛升級的依據）。
   4. 受影響的 id 同步更新到 config/vote-results.json。
+  5. id 因改名而變動時，舊 id 附加到該筆的 id_prev（清單）。網頁靠它把用戶
+     最愛、多軌編輯器、舊分享連結轉到新 id；gen_og.py 也會為舊 id 保留轉址頁。
+     id_prev 內的 id 永不再分配給其他音效。
+
+改標籤也走這支：先改 voices.json 的 tags（或用 retag_voices.py），再執行本腳本。
 
 設計原則：只碰真正不符規範的條目，正常條目連 id 都不會變動，
 因此可以放心重複執行（冪等）。
@@ -76,8 +81,10 @@ def valid_ids_for(filename: str):
     return [ufid64.ufid(filename, **UA, k=k) for k in range(MAX_K)]
 
 
-def build_plan():
-    voices = json.loads(VOICES_JSON.read_text(encoding="utf-8"))
+def build_plan(voices=None):
+    """voices 給定時以記憶體內的資料規劃（retag_voices.py 用），否則讀 voices.json。"""
+    if voices is None:
+        voices = json.loads(VOICES_JSON.read_text(encoding="utf-8"))
     tags_def = json.loads(TAGS_JSON.read_text(encoding="utf-8"))
     streamers = {t["key"] for t in tags_def if t.get("role") == "streamer"}
     fatal, changes = [], []
@@ -102,7 +109,8 @@ def build_plan():
     # ---- 2. id：有效者保留，失效者重算 ----
     # 先收集「不需變動」的 id 佔位
     need_fix = []
-    taken = set()
+    # 曾經用過的 id（id_prev）永不再分配，否則舊最愛／舊連結會指到別的音效
+    taken = {x for e in voices for x in e.get("id_prev", [])}
     for p in plan:
         e = voices[p["i"]]
         if e["id"] in valid_ids_for(p["new_file"]):
@@ -162,13 +170,37 @@ def write_json_crlf(path: Path, data, indent=4):
 
 
 def execute(voices, plan, changes, renames, log):
-    BACKUP_DIR.mkdir(exist_ok=True)
+    """回傳本次的備份目錄。任何一步失敗都會把檔名與 config/*.json 還原後再拋出。"""
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    bdir, n = BACKUP_DIR / stamp, 1
+    while bdir.exists():  # 同一秒內連續執行也不可覆蓋上一份備份
+        n += 1
+        bdir = BACKUP_DIR / f"{stamp}-{n}"
+    bdir.mkdir(parents=True)
     for f in (VOICES_JSON, TAGS_JSON, VOTES_JSON):
-        shutil.copy2(f, BACKUP_DIR / f.name)
-    log(f"[備份] config/*.json → {BACKUP_DIR.name}/")
+        shutil.copy2(f, bdir / f.name)
+    log(f"[備份] config/*.json → {bdir.relative_to(ROOT)}/")
 
+    done = []
+    try:
+        _apply(voices, plan, changes, renames, bdir, done, log)
+        verify(log)
+    except BaseException:
+        for old, new in reversed(done):
+            (VOICES_DIR / new).rename(VOICES_DIR / old)
+        for f in (VOICES_JSON, VOTES_JSON):
+            shutil.copy2(bdir / f.name, f)
+        log(f"[還原] 發生錯誤，已還原 {len(done)} 個更名與 config/*.json（備份仍在 {bdir}）")
+        raise
+    return bdir
+
+
+def _apply(voices, plan, changes, renames, bdir, done, log):
     for old, new in renames:
+        if (VOICES_DIR / new).exists() and nkey(new) != nkey(old):
+            raise FileExistsError(f"目標檔已存在：{new!r}")
         (VOICES_DIR / old).rename(VOICES_DIR / new)
+        done.append((old, new))
     log(f"[更名] voices/ 內 {len(renames)} 個檔案")
 
     idmap = {}
@@ -178,6 +210,9 @@ def execute(voices, plan, changes, renames, log):
         if p["new_id"] != p["old_id"]:
             idmap[p["old_id"]] = p["new_id"]
             e["id"] = p["new_id"]
+            prev = e.setdefault("id_prev", [])
+            if p["old_id"] not in prev:
+                prev.append(p["old_id"])
     write_json_crlf(VOICES_JSON, voices)
     log(f"[寫出] voices.json（{len(voices)} 筆，{len(idmap)} 筆 id 變更）")
 
@@ -192,7 +227,7 @@ def execute(voices, plan, changes, renames, log):
                               encoding="utf-8", newline="\n")
     log(f"[更新] vote-results.json（{n} 筆 id 重對應）")
 
-    with open(BACKUP_DIR / "naming-fix-map.csv", "w", encoding="utf-8-sig", newline="") as f:
+    with open(bdir / "naming-fix-map.csv", "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)
         w.writerow(["old_file", "new_file", "old_id", "new_id"])
         for p in changes:
@@ -222,11 +257,16 @@ def verify(log):
             errors.append(f"檔名仍不符規範：{e['file']!r} 應為 {want!r}")
         if e["id"] not in valid_ids_for(e["file"]):
             errors.append(f"id 仍無法由檔名重算：{e['file']!r}")
+    prevs = [x for e in voices for x in e.get("id_prev", [])]
+    if len(set(prevs)) != len(prevs):
+        errors.append("id_prev 有重複（同一個舊 id 指向兩筆音效）")
+    if set(prevs) & set(ids):
+        errors.append(f"id_prev 與現行 id 重疊：{sorted(set(prevs) & set(ids))[:5]}")
 
     if errors:
         for e in errors[:20]:
             log("[驗證失敗] " + e)
-        raise SystemExit("驗證未通過。備份在 " + str(BACKUP_DIR))
+        raise SystemExit("驗證未通過。")
     log(f"[驗證] 通過：{len(voices)} 筆全部符合檔名規範、id 皆可由檔名重算、"
         f"與 voices/ {len(disk)} 檔完全對帳。")
 
@@ -252,9 +292,8 @@ def main():
     if not args.execute:
         print("\ndry-run 完成，未變更任何檔案。加 --execute 正式執行。")
         return
-    execute(voices, plan, changes, renames, log)
-    verify(log)
-    print("完成。")
+    bdir = execute(voices, plan, changes, renames, log)
+    print(f"完成。備份在 {bdir}")
 
 
 if __name__ == "__main__":

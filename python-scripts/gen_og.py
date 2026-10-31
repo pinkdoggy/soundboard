@@ -204,24 +204,31 @@ def ask_mode(n_existing, log):
         log("  輸入無效，請輸入 1、2 或 3。")
 
 
+def page_ids(entry):
+    """一條音效要產生分享頁的 id：現行 id ＋ 改名前的 id_prev。"""
+    return [entry["id"], *entry.get("id_prev", [])]
+
+
 def build_pages(voices, streamers, execute, log, mode="force"):
     """產生分享頁。回傳 (總位元組數, 統計)。
 
     無論哪種模式都會清掉「已不存在於 voices.json」的舊頁面，
     否則已刪除音效的分享連結會繼續存活並指向不存在的音效。
+    改標籤而換掉的 id（id_prev）保留一頁，內容與現行 id 相同（轉址到新 id），
+    舊分享連結因此繼續有效。
     """
     stats = {"written": 0, "unchanged": 0, "skipped": 0, "removed": 0}
     if execute:
         OUT_DIR.mkdir(parents=True, exist_ok=True)
-        valid = {f"{e['id']}.html" for e in voices}
+        valid = {f"{i}.html" for e in voices for i in page_ids(e)}
         for p in OUT_DIR.iterdir():
             if p.is_file() and p.name not in valid:
                 p.unlink()
                 stats["removed"] += 1
 
     total = 0
-    for e in voices:
-        dst = OUT_DIR / f"{e['id']}.html"
+    for e, sid in ((e, i) for e in voices for i in page_ids(e)):
+        dst = OUT_DIR / f"{sid}.html"
         content = render(e, streamers)
         total += len(content.encode("utf-8"))
         if not execute:
@@ -296,7 +303,7 @@ def verify(voices, streamers, log):
     """重讀產出做獨立驗證。"""
     errors = []
     files = {p.stem for p in OUT_DIR.iterdir() if p.suffix == ".html"}
-    ids = {e["id"] for e in voices}
+    ids = {i for e in voices for i in page_ids(e)}
     if files != ids:
         errors.append(f"s/ 與 voices.json 不符：僅檔案 {len(files-ids)}、僅JSON {len(ids-files)}")
     for t in streamers.values():
@@ -323,6 +330,11 @@ def verify(voices, streamers, log):
         # 平台會改抓 og:url 指到的位址，預覽就可能對不上。
         if f'og:url" content="{BASE_URL}s/{e["id"]}"' not in txt:
             errors.append(f"og:url 不是免副檔名形式：{e['id']}")
+    # 舊 id 的頁必須轉址到現行 id
+    for e in voices:
+        for prev in e.get("id_prev", []):
+            if f'"../?sound={e["id"]}"' not in (OUT_DIR / f"{prev}.html").read_text(encoding="utf-8"):
+                errors.append(f"舊 id 轉址錯誤：{prev} → {e['id']}")
 
     raw = INDEX_RAW.read_text(encoding="utf-8")
     if MARK_BEGIN not in raw or f"收藏了{len(voices)}條" not in raw:

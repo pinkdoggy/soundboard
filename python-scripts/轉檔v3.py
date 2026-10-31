@@ -8,7 +8,14 @@
   以提高穩健性；成功時會於訊息中標註（fallback）。
 - 其餘行為與參數維持一致（I/TP/LRA、取樣率、聲道/編碼策略等）。
 
-支援副檔名：.mp4 .mp3 .m4a .wav .flac
+安全性修正（2026-10）：
+- 先寫入「<輸出>.part」暫存檔，成功後才改名為正式檔名；中斷不會留下殘缺的 mp3
+  被下次當成「已存在」而略過。
+- 後備方案不再強制覆寫正式輸出檔。
+- 多個輸入會產生同一個輸出檔（如 a.m4a 與 a.mp4）時直接中止，不再互相覆蓋。
+- 任何一檔失敗即以退出碼 1 結束，呼叫端才能察覺。
+
+支援副檔名：.mp4 .mp3 .m4a .wav .flac .ogg .opus .webm .aac
 需要：系統可執行 ffmpeg/ffprobe。
 """
 
@@ -26,7 +33,7 @@ from typing import Dict, Optional, Tuple
 
 from tqdm import tqdm
 
-SUPPORTED_EXTS = {".mp4", ".mp3", ".m4a", ".wav", ".flac"}
+SUPPORTED_EXTS = {".mp4", ".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".webm", ".aac"}
 DEFAULT_OUT_DIR_NAME = "已轉換"
 
 @dataclass
@@ -181,7 +188,7 @@ def build_apply_cmd(
     cmd += ["-i", str(in_path), "-vn", "-map_metadata", "0"]
     cmd += ["-af", loudnorm_apply]
     cmd += _encode_args_for(src_info, keep_channels, target_sr)
-    cmd += [str(out_path)]
+    cmd += ["-f", "mp3", str(out_path)]
     return cmd
 
 
@@ -201,7 +208,7 @@ def build_singlepass_cmd(
     cmd += ["-i", str(in_path), "-vn", "-map_metadata", "0"]
     cmd += ["-af", loudnorm_single]
     cmd += _encode_args_for(src_info, keep_channels, target_sr)
-    cmd += [str(out_path)]
+    cmd += ["-f", "mp3", str(out_path)]
     return cmd
 
 
@@ -221,13 +228,30 @@ def _try_fallback_singlepass(
         target_sr=target_sr,
         src_info=src_info,
         target=target,
-        force_overwrite=True,  # 後備重試時強制覆寫，避免殘留不完整輸出擋住
+        force_overwrite=True,  # 只覆寫本程式自己的 .part 暫存檔，正式輸出另由 _finalize 處理
     )
     rc, fo, fe = run_cmd(fallback_cmd)
     if rc == 0:
         return True, f"(已使用單段式 loudnorm 後備方案)\n指令：{' '.join(fallback_cmd)}"
     else:
         return False, f"(後備方案失敗)\n指令：{' '.join(fallback_cmd)}\n錯誤：\n{fe.strip()}"
+
+
+def part_path_for(out_path: Path) -> Path:
+    return out_path.with_name(out_path.name + ".part")
+
+
+def _finalize(tmp_path: Path, out_path: Path, force_overwrite: bool) -> Tuple[bool, str]:
+    """把完成的暫存檔改名為正式輸出；未指定 --force 時絕不覆寫既有檔。"""
+    try:
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            return False, "轉檔結束但暫存檔不存在或為空"
+        if out_path.exists() and not force_overwrite:
+            return False, f"正式輸出檔已存在，未覆寫：{out_path}"
+        os.replace(tmp_path, out_path)
+        return True, ""
+    except Exception as e:
+        return False, f"暫存檔改名失敗：{e}"
 
 
 def process_one(
@@ -238,7 +262,35 @@ def process_one(
     force_overwrite: bool,
     target: LoudnormTarget,
 ) -> Tuple[str, bool, str]:
-    """處理單一檔案。回傳 (相對輸出路徑/檔名, success, message)。"""
+    """處理單一檔案。回傳 (相對輸出路徑/檔名, success, message)。
+
+    ffmpeg 一律寫入 <out>.part，成功後才改名，失敗則刪除暫存檔。
+    """
+    tmp_path = part_path_for(out_path)
+    try:
+        out_rel, ok, msg = _process_to(in_path, tmp_path, keep_channels, target_sr, target)
+        if ok:
+            ok, err = _finalize(tmp_path, out_path, force_overwrite)
+            if not ok:
+                msg = err
+        return (str(out_path), ok, msg)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+def _process_to(
+    in_path: Path,
+    out_path: Path,
+    keep_channels: bool,
+    target_sr: int,
+    target: LoudnormTarget,
+) -> Tuple[str, bool, str]:
+    """實際轉檔到 out_path（即暫存檔，可覆寫）。"""
+    force_overwrite = True
     try:
         src = ffprobe_audio_info(in_path)
     except Exception as e:
@@ -310,6 +362,14 @@ def collect_inputs(input_dir: Path, output_dir: Path, recursive: bool = False) -
     return pairs, len(pairs)
 
 
+def find_output_collisions(pairs: list) -> Dict[str, list]:
+    """找出會寫到同一個輸出檔的輸入（Windows 檔名不分大小寫）。"""
+    by_out: Dict[str, list] = {}
+    for in_path, out_path in pairs:
+        by_out.setdefault(str(out_path).casefold(), []).append(in_path)
+    return {k: v for k, v in by_out.items() if len(v) > 1}
+
+
 def main():
     if not have_ffmpeg() or not have_ffprobe():
         if not have_ffmpeg():
@@ -359,8 +419,15 @@ def main():
 
     pairs, total = collect_inputs(input_dir, output_dir, args.recursive)
     if total == 0:
-        print("沒有可處理的檔案。支援：.mp4 .mp3 .m4a .wav .flac")
-        return
+        print("沒有可處理的檔案。支援：" + " ".join(sorted(SUPPORTED_EXTS)))
+        return 0
+
+    collisions = find_output_collisions(pairs)
+    if collisions:
+        print("錯誤：以下輸入檔會轉成同一個輸出檔，為避免互相覆蓋已中止。請先更名：", file=sys.stderr)
+        for ins in collisions.values():
+            print("  - " + " / ".join(str(p) for p in ins), file=sys.stderr)
+        return 1
 
     print("=== 設定 ===")
     print(f"輸入資料夾：{input_dir}")
@@ -379,13 +446,13 @@ def main():
             info = ffprobe_audio_info(sample[0])
         except Exception as e:
             print(f"[DRY-RUN] ffprobe 失敗：{e}")
-            return
+            return 1
         print("[DRY-RUN] 兩段式量測指令：", " ".join(build_measure_cmd(sample[0], target)))
         dummy_apply = build_apply_cmd(sample[0], sample[1], args.keep_channels, args.sample_rate, info, target, True)
         print("[DRY-RUN] 兩段式套用指令（值將以量測結果替換）：", " ".join(dummy_apply))
         dummy_fallback = build_singlepass_cmd(sample[0], sample[1], args.keep_channels, args.sample_rate, info, target, True)
         print("[DRY-RUN] 後備（單段式 loudnorm）指令：", " ".join(dummy_fallback))
-        return
+        return 0
 
     # 去除已存在且不覆寫的項目
     todo = []
@@ -439,10 +506,12 @@ def main():
         for log in error_logs:
             print(log)
 
+    return 1 if failed else 0
+
 
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except KeyboardInterrupt:
         print("\n已中斷。", file=sys.stderr)
         sys.exit(130)

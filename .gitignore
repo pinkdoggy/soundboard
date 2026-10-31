@@ -5,3 +5,7 @@ python-scripts/workflow.ini
 voices/desktop.ini
 backup-kingxie/
 backup-voices-naming/
+python-scripts/discord_fetch.ini
+python-scripts/discord_state.json
+backup-ingest/
+__pycache__/

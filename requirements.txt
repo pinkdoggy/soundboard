@@ -1,0 +1,3 @@
+# python-scripts 依賴（另需系統安裝 ffmpeg / ffprobe，Node.js 供 build.bat 使用）
+discord.py>=2.4
+tqdm>=4.66

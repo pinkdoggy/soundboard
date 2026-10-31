@@ -42,50 +42,40 @@ soundboard/
 ├── index.html                   # 主要網站檔案（部屬用）
 ├── index-raw.html               # 主要網站檔案（原始碼）
 ├── config/                      # 配置檔案
-│   ├── sounds.json              # 音效清單與元數據
+│   ├── voices.json              # 音效清單與元數據
 │   ├── tags.json                # 標籤定義（主播、類型）
 │   └── vote-results.json        # 票選結果資料
-├── sounds/                      # 音效檔案目錄（.mp3）
+├── voices/                      # 音效檔案目錄
+├── s/                           # 每條音效的分享頁（gen_og.py 產生）
 ├── avatars/                     # 主播頭像圖片
 ├── assets/                      # 其他靜態資源
 ├── scripts/                     # 外部腳本庫
 │   └── Sortable.min.js          # 拖曳排序庫
-├── python-scripts/              # 音效處理與資料生成腳本
-│   ├── 轉檔v3.py                # 音訊轉檔與標準化
-│   ├── JSON生成v3.py            # 從檔名生成 JSON 索引
-│   ├── 檔名清理.py              # 批次清理檔名
-│   └── ufid64.py                # 生成唯一 ID
+├── python-scripts/              # 投稿匯入、轉檔與建置腳本（見 doc/scripts-guide.md）
+│   ├── discord_fetch.py         # 從 Discord 論壇頻道下載投稿
+│   ├── update_gui.py            # 投稿審核 GUI
+│   ├── voices_ingest.py         # 前處理 + 安全寫入 voices
+│   ├── 轉檔v3.py                # 音訊轉檔與響度標準化
+│   ├── fix_voices_naming.py     # 檔名／id 規範校正
+│   ├── gen_og.py / build.py     # 建置（由 build.bat 呼叫）
+│   └── legacy/                  # 已停用的舊流程（勿用）
 ├── misc/                        # 雜項檔案
 └── doc/                         # 技術文檔
 ```
 
 ## 音效資料管理
 
-### 添加新音效
-
-1. 將音效檔案放入 `sounds/` 目錄
-2. 檔名格式：`<主播縮寫>-<標題>[<標籤>].mp3`
-   - 例：`萬-最棒的音效版.mp3`
-   - 例：`萬-豹-OOOO[笑,迷因].mp3`
-3. 執行處理流程（見下方腳本使用）
-
-### Python 腳本工作流程
-
-詳見 [文檔目錄](doc/) 中的「腳本使用指南」，基本流程：
+### 添加新音效（社群投稿）
 
 ```bash
-# 1. 清理檔名
-python python-scripts/檔名清理.py -i sounds/
-
-# 2. 轉檔並標準化音量
-python python-scripts/轉檔v3.py -i sounds/ -o sounds/已轉換/
-
-# 3. 生成 JSON 索引
-python python-scripts/JSON生成v3.py -i sounds/ -o config/sounds.json
-
-# 4. 生成唯一 ID
-python python-scripts/ufid64.py config/sounds.json --inplace --namespace soundboard --bytes 4
+pip install -r requirements.txt               # 另需 ffmpeg / ffprobe、Node.js
+python python-scripts/discord_fetch.py        # 1. 下載標記之後的投稿、驗證、打標記
+python python-scripts/update_gui.py           # 2. 試聽審核 → 預覽 → 確認寫入 voices
+build.bat                                     # 3. 產生分享頁並壓縮網頁
 ```
+
+檔名格式為 `<實況主>_<實況主>_<標題>[<其他標籤>].mp3`，由審核介面依 title/tags 自動產生，
+id 由檔名決定性計算（無 namespace、4 bytes）。詳見 [doc/scripts-guide.md](doc/scripts-guide.md)。
 
 ## 架構說明
 
