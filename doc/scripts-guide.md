@@ -32,7 +32,7 @@ build.bat                                # 3. 產生分享頁、壓縮 index.htm
 ### 目錄
 
 ```
-config/voices.json      音效清單（網站讀取；陣列順序 = 網站預設顯示順序）
+config/voices.json      音效清單（網站讀取；網站預設把得獎音效排最前，其餘由陣列尾端往前顯示，即新到舊）
 config/tags.json        標籤定義（實況主 role=streamer、分類 role=category）
 config/vote-results.json 票選結果（以 id 對應）
 voices/                 音檔（扁平，不分子資料夾）

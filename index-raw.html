@@ -3583,10 +3583,11 @@
           state.tagList = tagsJson.map(t => ({ key: utils.slug(t.key), name: t.name, color: t.color, role: t.role, avatar: t.avatar }));
           state.tagList.forEach(t => { state.tags[t.key] = t; });
           // 讀取音效。若配置檔中包含 id，則使用該 id；否則 fallback 到檔名。加上版本字串。
+          // voices.json 只在尾端附加新音效，反轉後即為「最新到最舊」；得獎音效稍後再移到最前面。
           state.sounds = soundsJson.map(s => {
             const id = s.id || s.file.replace(/^.*[\\\/]/, '');
             return { id, src: withV(`voices/${s.file}`), file: s.file, title: s.title, tags: s.tags.slice() };
-          });
+          }).reverse();
           state.soundMap = new Map(state.sounds.map(s => [s.id, s]));
           // 舊 id → 新 id 對照表（供改版前的分享連結 fallback）
           state.idOldMap = buildOldIdMap(soundsJson);
@@ -3919,7 +3920,7 @@
             return sound.tags.some(tag =>
               tag.includes('三週年') || tag.includes('三周年')
             );
-          });
+          }).reverse(); // 主清單是新到舊，三週年面板維持 voices.json 的原本排列
 
           if (anniversarySounds.length === 0) {
             console.warn('找不到三週年音效');
