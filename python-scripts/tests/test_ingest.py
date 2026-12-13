@@ -4,6 +4,7 @@
 
   python -m unittest discover -s python-scripts/tests -v
 """
+import asyncio
 import importlib.util
 import json
 import shutil
@@ -395,6 +396,38 @@ class MarkerTest(unittest.TestCase):
         self.assertEqual(df.match_streamer("阿萬投稿區", 1, {}, st), "阿萬")
         self.assertIsNone(df.match_streamer("綜合", 1, {}, st))
         self.assertEqual(df.match_streamer("綜合", 1, {"綜合": "貓下去"}, st), "貓下去")
+
+
+@unittest.skipUnless(importlib.util.find_spec("discord"), "需要 discord.py")
+class FetchChannelsTest(unittest.TestCase):
+    # 999 代表 discord.py 不認得的類型（實際遇到的是伺服器的類型 20 頻道）
+    RAW = [{"id": "1", "type": 4, "name": "投稿分類", "position": 0},
+           {"id": "2", "type": 0, "name": "投稿區", "position": 1, "parent_id": "1"},
+           {"id": "3", "type": 999, "name": "server-hub", "position": 2},
+           {"id": "4", "type": 999, "name": "分類內新類型", "position": 3, "parent_id": "1"}]
+
+    def test_unknown_channel_type_is_skipped(self):
+        import discord
+        raw = self.RAW
+
+        class Guild:
+            id = 9
+
+            async def fetch_channels(self):
+                raise discord.InvalidData("Unknown channel type 999")
+
+        class Http:
+            async def get_all_guild_channels(self, guild_id):
+                return raw
+
+        guild, logs = Guild(), []
+        guild._state = SimpleNamespace(http=Http())
+        channels = asyncio.run(df.fetch_guild_channels(guild, 1, logs.append))
+        self.assertEqual([c.id for c in channels], [1, 2])
+        target, kids = df.target_channels(channels, 1)
+        self.assertEqual((target.id, [c.id for c in kids]), (1, [2]))
+        self.assertIn("不影響下載", logs[0])
+        self.assertIn("不會下載", logs[1])
 
 
 @unittest.skipUnless(shutil.which("ffmpeg"), "需要 ffmpeg")

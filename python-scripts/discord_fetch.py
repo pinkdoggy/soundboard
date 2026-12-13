@@ -287,11 +287,35 @@ def load_config(require_users=True):
 # --------------------------------------------------------------------------- #
 #  Discord
 # --------------------------------------------------------------------------- #
+async def fetch_guild_channels(guild, target_id: int, log):
+    """
+    guild.fetch_channels() 只要遇到一個 discord.py 不認得的頻道類型（例如類型 20）就整批失敗；
+    這時改讀原始資料，只略過不認得的那幾個。
+    """
+    import discord
+    from discord.guild import _guild_channel_factory
+    try:
+        return await guild.fetch_channels()
+    except discord.InvalidData:
+        pass
+    channels = []
+    for d in await guild._state.http.get_all_guild_channels(guild.id):
+        factory, _ = _guild_channel_factory(d["type"])
+        if factory is None:
+            inside = target_id in (int(d["id"]), int(d.get("parent_id") or 0))
+            log(f"[略過] 不認得的頻道類型 {d['type']}：{d.get('name')}（ID {d['id']}）"
+                + ("　← 在投稿目標內，裡面的投稿不會下載" if inside else "　（不在投稿目標內，不影響下載）"))
+            continue
+        channels.append(factory(guild=guild, state=guild._state, data=d))
+    return channels
+
+
 async def iter_units(client, cfg, log):
     """列出目標下的 (頻道, 貼文或頻道本身)。"""
     import discord
     guild = await client.fetch_guild(cfg["guild_id"])
-    target, channels = target_channels(await guild.fetch_channels(), cfg["category_id"])
+    target, channels = target_channels(
+        await fetch_guild_channels(guild, cfg["category_id"], log), cfg["category_id"])
     if target is None:
         raise RuntimeError(f"找不到目標 {cfg['category_id']}（分類或論壇頻道），或 bot 看不到它")
     active = await guild.active_threads()
@@ -510,7 +534,8 @@ async def check(args, cfg, log):
         except discord.HTTPException as e:
             err(f"讀不到 bot 在伺服器內的成員資料：{e}")
             return 1
-        cat, channels = target_channels(await guild.fetch_channels(), cfg["category_id"])
+        cat, channels = target_channels(
+            await fetch_guild_channels(guild, cfg["category_id"], log), cfg["category_id"])
         if cat is None:
             err(f"找不到目標 {cfg['category_id']}（分類或論壇頻道），或 bot 看不到它")
             return 1
